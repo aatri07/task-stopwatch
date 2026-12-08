@@ -10,8 +10,13 @@
  *
  * Data model (localStorage key STORE_KEY):
  *   cats:   [{ slot: 0-7, name, archived }]   slot = permanent id + color
- *   events: [{ t: epoch ms, c: slot | null }] sorted by t; c=null means "stopped".
+ *   events: [{ t: epoch ms, c: slot | null, z: tz offset }] sorted by t; c=null means "stopped".
  *   Event i covers the time from events[i].t until events[i+1].t (or now).
+ *
+ * Time zones: z is the phone's UTC offset in minutes when the tap happened
+ * (Date#getTimezoneOffset, positive west of UTC). Durations only use t, so they
+ * are always exact. z is used to sort time into calendar days in the zone where
+ * it was logged, so past days keep their shape after you travel.
  */
 
 const STORE_KEY = 'timeLaps.v1';
@@ -38,7 +43,14 @@ function defaultState() {
 function load() {
   try {
     const s = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (s && Array.isArray(s.cats) && Array.isArray(s.events)) return s;
+    if (s && Array.isArray(s.cats) && Array.isArray(s.events)) {
+      // Entries from before time zones were recorded get the phone's offset at that
+      // moment, saved right away so they stay pinned to it even after travelling.
+      let tagged = false;
+      for (const e of s.events) if (typeof e.z !== 'number') { e.z = new Date(e.t).getTimezoneOffset(); tagged = true; }
+      if (tagged) localStorage.setItem(STORE_KEY, JSON.stringify(s));
+      return s;
+    }
   } catch (_) { /* fall through */ }
   return defaultState();
 }
@@ -54,6 +66,7 @@ if (navigator.storage && navigator.storage.persist) navigator.storage.persist().
 
 /** Sort, drop duplicate consecutive categories, drop leading "stopped" events. */
 function normalize() {
+  for (const e of state.events) if (typeof e.z !== 'number') e.z = new Date(e.t).getTimezoneOffset(); // imports
   state.events.sort((a, b) => a.t - b.t);
   const out = [];
   for (const e of state.events) {
@@ -87,7 +100,7 @@ function switchTo(slot) {
   const cur = current();
   if (cur && cur.c === slot) return;
   if (!cur && slot === null) return;
-  state.events.push({ t: Date.now(), c: slot });
+  state.events.push({ t: Date.now(), c: slot, z: new Date().getTimezoneOffset() });
   save();
   render();
   if (navigator.vibrate) navigator.vibrate(15);
@@ -107,7 +120,19 @@ function switchTo(slot) {
 
 const startOfDay = ms => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
 const addDays = (dayStart, n) => { const d = new Date(dayStart); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime(); };
-const dayKey = ms => { const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+const pad2 = n => String(n).padStart(2, '0');
+/** Sortable key "YYYY-MM-DD" for a moment, in the phone's current time zone. */
+const dayKey = ms => { const d = new Date(ms); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+
+/*
+ * "Wall time": the clock reading where an entry was logged, encoded as if it were UTC.
+ * wall = t - z minutes. Reading it back with UTC getters/formatting gives the original
+ * local date and time, regardless of the phone's current zone.
+ */
+const toWall = (t, z) => t - z * 60000;
+const fromWall = (wall, z) => wall + z * 60000;
+const wallKey = wall => { const d = new Date(wall); return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`; };
+const eventKey = e => wallKey(toWall(e.t, e.z));
 
 function fmtClock(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -122,31 +147,42 @@ function fmtDur(ms) {
 }
 const fmtTime = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const fmtDay = ms => new Date(ms).toLocaleDateString([], { weekday: 'short', month: 'numeric', day: 'numeric' });
-function toLocalInput(ms) {
-  const d = new Date(ms);
-  const p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+// Same, but for an event's time as it read on the clock where it was logged.
+const fmtEventTime = e => new Date(toWall(e.t, e.z)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
+const fmtEventDay = e => new Date(toWall(e.t, e.z)).toLocaleDateString([], { weekday: 'short', month: 'numeric', day: 'numeric', timeZone: 'UTC' });
+function fmtOffset(z) {
+  const m = -z, sign = m >= 0 ? '+' : '-', a = Math.abs(m);
+  return `UTC${sign}${Math.floor(a / 60)}${a % 60 ? ':' + pad2(a % 60) : ''}`;
 }
+/** Value for <input type="datetime-local"> showing the event's own wall-clock time. */
+const toEventInput = e => new Date(toWall(e.t, e.z)).toISOString().slice(0, 16);
+/** Inverse: parse a datetime-local value as wall time in offset z. */
+const fromEventInput = (value, z) => fromWall(new Date(value + ':00Z').getTime(), z);
 
-/** Segments [{c, start, end}] for tracked (non-stopped) time. */
+/** Segments [{c, z, start, end}] for tracked (non-stopped) time. */
 function segments(now = Date.now()) {
   const ev = state.events, out = [];
   for (let i = 0; i < ev.length; i++) {
     if (ev[i].c === null) continue;
-    out.push({ c: ev[i].c, start: ev[i].t, end: i + 1 < ev.length ? ev[i + 1].t : now });
+    out.push({ c: ev[i].c, z: ev[i].z, start: ev[i].t, end: i + 1 < ev.length ? ev[i + 1].t : now });
   }
   return out;
 }
 
-/** Map dayKey -> { slot: ms } for days within [fromDay, toDayExclusive). Splits at midnight. */
-function totalsByDay(fromDay, toDay, now = Date.now()) {
+/**
+ * Map "YYYY-MM-DD" -> { slot: ms }. Each segment is split at midnight in the time zone
+ * it was started in. Segments that ended before `since` are skipped (pass a little
+ * slack, since zones differ by up to ~26h).
+ */
+function totalsByDay(since = -Infinity, now = Date.now()) {
   const map = new Map();
   for (const s of segments(now)) {
-    let a = Math.max(s.start, fromDay);
-    const b = Math.min(s.end, toDay);
+    if (s.end < since) continue;
+    let a = toWall(s.start, s.z);
+    const b = toWall(s.end, s.z);
     while (a < b) {
-      const next = Math.min(addDays(startOfDay(a), 1), b);
-      const k = dayKey(a);
+      const next = Math.min((Math.floor(a / DAY_MS) + 1) * DAY_MS, b);
+      const k = wallKey(a);
       const day = map.get(k) || {};
       day[s.c] = (day[s.c] || 0) + (next - a);
       map.set(k, day);
@@ -157,8 +193,7 @@ function totalsByDay(fromDay, toDay, now = Date.now()) {
 }
 
 function todayTotals(now = Date.now()) {
-  const t0 = startOfDay(now);
-  return totalsByDay(t0, addDays(t0, 1), now).get(dayKey(now)) || {};
+  return totalsByDay(now - 2 * DAY_MS, now).get(dayKey(now)) || {};
 }
 
 /* ---------- Escaping ---------- */
@@ -220,17 +255,19 @@ let logDay = startOfDay(Date.now());
 
 function renderLog() {
   const el = document.getElementById('view-log');
-  const dayEnd = addDays(logDay, 1);
   const ev = state.events;
+  const key = dayKey(logDay);
   const isToday = logDay === startOfDay(Date.now());
+  const curZ = new Date().getTimezoneOffset();
 
-  // Event that was already running when this day began.
-  let carryIdx = -1;
-  for (let i = 0; i < ev.length && ev[i].t < logDay; i++) carryIdx = i;
-  const carry = carryIdx >= 0 && ev[carryIdx].c !== null ? ev[carryIdx] : null;
-
+  // Entries belong to the day they were logged on, in the zone they were logged in.
   const rows = [];
-  ev.forEach((e, i) => { if (e.t >= logDay && e.t < dayEnd) rows.push(i); });
+  ev.forEach((e, i) => { if (eventKey(e) === key) rows.push(i); });
+
+  // Entry that was already running when this day began.
+  let carryIdx = rows.length ? rows[0] - 1 : -1;
+  if (!rows.length) for (let i = 0; i < ev.length && eventKey(ev[i]) < key; i++) carryIdx = i;
+  const carry = carryIdx >= 0 && ev[carryIdx].c !== null ? ev[carryIdx] : null;
 
   const optionsFor = sel => [
     ...state.cats.slice().sort((a, b) => a.slot - b.slot)
@@ -249,8 +286,8 @@ function renderLog() {
         <select data-act="cat">${optionsFor(e.c)}</select>
         <button class="del" data-act="del">Delete</button>
         <div class="meta">
-          <input type="datetime-local" data-act="time" value="${toLocalInput(e.t)}">
-          <span class="muted num">${e.c === null ? '' : (end ? fmtDur(dur) : `${fmtDur(dur)} · running`)}</span>
+          <input type="datetime-local" data-act="time" value="${toEventInput(e)}">
+          <span class="muted num">${e.c === null ? '' : (end ? fmtDur(dur) : `${fmtDur(dur)} · running`)}${e.z !== curZ ? ` · ${fmtOffset(e.z)}` : ''}</span>
         </div>
       </div>`;
   };
@@ -264,10 +301,10 @@ function renderLog() {
     </div>
     <div class="log-list">
       ${carry ? `<div class="log-row"><span class="swatch" style="background:${colorVar(carry.c)}"></span>
-        <span class="muted">${esc(catBySlot(carry.c).name)} — carried over from ${fmtDay(carry.t)} ${fmtTime(carry.t)}</span></div>` : ''}
+        <span class="muted">${esc(catBySlot(carry.c).name)} — carried over from ${fmtEventDay(carry)} ${fmtEventTime(carry)}</span></div>` : ''}
       ${rows.length ? rows.map(rowHtml).join('') : (carry ? '' : '<div class="empty">Nothing logged this day.</div>')}
     </div>
-    <p class="muted small">Tapped the wrong button or forgot to switch? Change a row's category or start time here. Deleting a row makes the previous activity continue through it.</p>
+    <p class="muted small">Tapped the wrong button or forgot to switch? Change a row's category or start time here. Deleting a row makes the previous activity continue through it. Times show as they were on the clock where you logged them; entries from another time zone are labeled with it.</p>
   `;
 
   el.querySelector('#log-prev').addEventListener('click', () => { logDay = addDays(logDay, -1); renderLog(); });
@@ -282,12 +319,12 @@ function renderLog() {
     row.querySelector('[data-act="del"]').addEventListener('click', () => {
       const e = state.events[i];
       const name = e.c === null ? 'this stop' : catBySlot(e.c).name;
-      if (!confirm(`Delete ${name} at ${fmtTime(e.t)}?`)) return;
+      if (!confirm(`Delete ${name} at ${fmtEventTime(e)}?`)) return;
       state.events.splice(i, 1);
       commitEdit();
     });
     row.querySelector('[data-act="time"]').addEventListener('change', e => {
-      const t = new Date(e.target.value).getTime();
+      const t = fromEventInput(e.target.value, state.events[i].z);
       const lo = i > 0 ? state.events[i - 1].t : -Infinity;
       const hi = i + 1 < state.events.length ? state.events[i + 1].t : Date.now();
       if (!Number.isFinite(t) || t <= lo || t >= hi) {
@@ -316,7 +353,7 @@ function renderStats() {
   const now = Date.now();
   const today = startOfDay(now);
   const from = addDays(today, -(statsRange - 1));
-  const map = totalsByDay(from, addDays(today, 1), now);
+  const map = totalsByDay(from - 2 * DAY_MS, now);
 
   const days = [];
   for (let d = today; d >= from; d = addDays(d, -1)) days.push({ start: d, totals: map.get(dayKey(d)) || {} });

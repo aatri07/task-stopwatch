@@ -1,6 +1,6 @@
 // Offline support: serve the app shell from cache, refresh it in the background.
 // Bump VERSION when you change any file so phones pick up the update.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `time-laps-${VERSION}`;
 const SHELL = [
   './',

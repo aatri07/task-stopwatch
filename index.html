@@ -29,6 +29,20 @@
     <button data-view="settings">Settings</button>
   </nav>
 
+  <dialog id="editor" aria-labelledby="editor-title">
+    <form method="dialog">
+      <div class="editor-head"><i id="editor-swatch"></i><h3 id="editor-title">Edit button</h3></div>
+      <input id="editor-name" type="text" maxlength="24" aria-label="Name" autocomplete="off">
+      <p id="editor-note" class="muted small"></p>
+      <!-- Save is first in the DOM so pressing Enter saves; row-reverse puts it on the right. -->
+      <div class="dialog-actions">
+        <button value="save" class="btn primary">Save</button>
+        <button value="cancel" class="btn">Cancel</button>
+        <button value="delete" class="btn danger">Delete</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="tooltip" role="status" hidden></div>
   <div id="toast" role="status" hidden></div>
 

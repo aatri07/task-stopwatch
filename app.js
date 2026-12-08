@@ -9,7 +9,7 @@
  * locking the phone, or rebooting changes nothing.
  *
  * Data model (localStorage key STORE_KEY):
- *   cats:   [{ slot: 0-7, name, archived }]   slot = permanent id + color
+ *   cats:   [{ slot: 0-9, name, archived }]   slot = permanent id + color
  *   events: [{ t: epoch ms, c: slot | null, z: tz offset }] sorted by t; c=null means "stopped".
  *   Event i covers the time from events[i].t until events[i+1].t (or now).
  *
@@ -20,7 +20,7 @@
  */
 
 const STORE_KEY = 'timeLaps.v1';
-const MAX_CATS = 8;          // eight distinct colors; a 9th would be ambiguous
+const MAX_CATS = 10;         // ten colors, checked to stay distinguishable (incl. color-blindness)
 const DAY_MS = 86400000;
 // Starter categories; the other slots stay empty for the user to fill in later.
 // Slot = permanent color, so Sleeping keeps violet regardless of what gets added.
@@ -86,11 +86,26 @@ const freeSlots = () => {
 };
 function addCategory(slot) {
   if (slot === undefined) slot = freeSlots()[0];
-  if (slot === undefined) { alert('All 8 slots are in use. Restore a hidden category or remove one with no history.'); return; }
+  if (slot === undefined) { alert(`All ${MAX_CATS} slots are in use. Restore a hidden category or delete one with no history.`); return; }
   const name = (prompt('Name for this slot? (e.g. Exercise, Class, Commute)') || '').trim().slice(0, 24);
   if (!name) return;
   state.cats.push({ slot, name, archived: false });
   save(); render();
+}
+function hasHistory(slot) { return state.events.some(e => e.c === slot); }
+/** Remove a category. With history it's only hidden (time stays in Stats/Log); otherwise its slot is freed. */
+function removeCategory(slot) {
+  const c = catBySlot(slot);
+  const cur = current();
+  if (cur && cur.c === slot) { alert(`Switch away from ${c.name} before deleting it.`); return false; }
+  const msg = hasHistory(slot)
+    ? `Delete the ${c.name} button? Its past time stays in your Stats and Log, and you can restore it from Settings.`
+    : `Delete ${c.name}? This frees up its slot.`;
+  if (!confirm(msg)) return false;
+  if (hasHistory(slot)) c.archived = true;
+  else state.cats = state.cats.filter(x => x.slot !== slot);
+  save(); render();
+  return true;
 }
 const current = () => state.events[state.events.length - 1] || null;
 const colorVar = slot => `var(--c${slot})`;
@@ -201,6 +216,8 @@ const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;
 
 /* ---------- Track view ---------- */
 
+let editMode = false;
+
 function renderTrack() {
   const el = document.getElementById('view-track');
   const cur = current();
@@ -215,7 +232,8 @@ function renderTrack() {
       <div class="now-clock num" data-live="elapsed">${running ? fmtClock(Date.now() - cur.t) : '0:00:00'}</div>
       <div class="muted small">${running ? `since ${fmtTime(cur.t)}` : '&nbsp;'}</div>
     </div>
-    <div class="cat-grid ${running ? 'dim' : ''}">
+    ${editMode ? '<p class="edit-hint">Tap a button to rename or delete it.</p>' : ''}
+    <div class="cat-grid ${running ? 'dim' : ''} ${editMode ? 'editing' : ''}">
       ${activeCats().map(c => `
         <button class="cat-btn ${running && cur.c === c.slot ? 'current' : ''}" data-slot="${c.slot}" style="--btn:${btnVar(c.slot)}">
           <span class="name">${esc(c.name)}</span>
@@ -228,10 +246,15 @@ function renderTrack() {
         </button>`).join('')}
     </div>
     <div class="row-actions">
+      <button class="btn" id="edit-btn">${editMode ? 'Done' : 'Edit buttons'}</button>
       <button class="btn danger" id="stop-btn" ${running ? '' : 'disabled'}>Stop tracking</button>
     </div>
   `;
-  el.querySelectorAll('.cat-btn[data-slot]').forEach(b => b.addEventListener('click', () => switchTo(Number(b.dataset.slot))));
+  el.querySelectorAll('.cat-btn[data-slot]').forEach(b => b.addEventListener('click', () => {
+    const slot = Number(b.dataset.slot);
+    if (editMode) openEditor(slot); else switchTo(slot);
+  }));
+  el.querySelector('#edit-btn').addEventListener('click', () => { editMode = !editMode; renderTrack(); });
   el.querySelectorAll('.cat-btn[data-empty]').forEach(b => b.addEventListener('click', () => addCategory(Number(b.dataset.empty))));
   el.querySelector('#stop-btn').addEventListener('click', () => switchTo(null));
 }
@@ -249,9 +272,105 @@ function tick() {
   }
 }
 
+/* ---------- Rename / delete dialog ---------- */
+
+const editor = document.getElementById('editor');
+let editorSlot = null;
+
+function openEditor(slot) {
+  const c = catBySlot(slot);
+  editorSlot = slot;
+  document.getElementById('editor-swatch').style.background = btnVar(slot);
+  document.getElementById('editor-name').value = c.name;
+  document.getElementById('editor-note').textContent = hasHistory(slot)
+    ? 'Deleting hides the button but keeps its past time in Stats and Log.'
+    : 'Nothing logged yet, so deleting frees this slot.';
+  editor.returnValue = '';
+  editor.showModal();
+}
+
+editor.addEventListener('close', () => {
+  const slot = editorSlot;
+  editorSlot = null;
+  if (slot === null) return;
+  const c = catBySlot(slot);
+  if (editor.returnValue === 'save') {
+    const v = document.getElementById('editor-name').value.trim().slice(0, 24);
+    if (v && v !== c.name) { c.name = v; save(); render(); }
+  } else if (editor.returnValue === 'delete') {
+    if (removeCategory(slot) && !activeCats().length) editMode = false;
+  }
+});
+
 /* ---------- Log view ---------- */
 
 let logDay = startOfDay(Date.now());
+let logMode = 'list';          // 'list' | 'timeline'
+let logScrollPending = false;  // scroll the timeline into view after day/mode changes
+const TL_PX = 1.25;            // timeline pixels per minute (24h = 1800px)
+
+/** Pieces of tracked time inside one calendar day (in the zone each piece was logged in). */
+function dayPieces(key, now = Date.now()) {
+  const [y, m, d] = key.split('-').map(Number);
+  const dayStart = Date.UTC(y, m - 1, d), dayEnd = dayStart + DAY_MS;
+  const out = [];
+  for (const s of segments(now)) {
+    const ws = toWall(s.start, s.z), we = toWall(s.end, s.z);
+    const a = Math.max(ws, dayStart), b = Math.min(we, dayEnd);
+    if (a < b) out.push({ ...s, top: (a - dayStart) / 60000, mins: (b - a) / 60000, ws, we, running: s.end === now && current() && current().c === s.c });
+  }
+  return { dayStart, pieces: out };
+}
+
+const fmtWall = w => new Date(w).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
+
+function timelineHtml(key) {
+  const now = Date.now();
+  const { dayStart, pieces } = dayPieces(key, now);
+  const H = 1440 * TL_PX;
+  const hours = Array.from({ length: 25 }, (_, h) => {
+    const label = new Date(Date.UTC(2000, 0, 1, h % 24)).toLocaleTimeString([], { hour: 'numeric', timeZone: 'UTC' });
+    return `<div class="tl-hour ${h % 6 ? '' : 'major'}" style="top:${h * 60 * TL_PX}px"><span>${label}</span></div>`;
+  }).join('');
+  const blocks = pieces.map(p => {
+    const name = esc(catBySlot(p.c).name);
+    const range = `${fmtWall(p.ws)}–${p.running ? 'now' : fmtWall(p.we)}`;
+    const dur = fmtDur(p.end - p.start);
+    const h = p.mins * TL_PX;
+    const label = h >= 34 ? `<b>${name}</b><span>${range} · ${dur}</span>`
+                : h >= 16 ? `<b>${name}</b> <span>${dur}</span>` : '';
+    return `<div class="tl-block" style="top:${p.top * TL_PX}px;height:${h}px;background:${btnVar(p.c)}"
+      data-tip="${name}" data-sub="${range} · ${dur}">${label}</div>`;
+  }).join('');
+  let nowLine = '';
+  if (key === dayKey(now)) {
+    const mins = (toWall(now, new Date().getTimezoneOffset()) - dayStart) / 60000;
+    if (mins >= 0 && mins <= 1440) nowLine = `<div class="tl-now" style="top:${mins * TL_PX}px"></div>`;
+  }
+  // Day summary, in fixed slot order.
+  const totals = {};
+  pieces.forEach(p => { totals[p.c] = (totals[p.c] || 0) + p.mins * 60000; });
+  const summary = Object.keys(totals).map(Number).sort((a, b) => a - b)
+    .map(c => `<span><i style="background:${btnVar(c)}"></i>${esc(catBySlot(c).name)} <b class="num">${fmtDur(totals[c])}</b></span>`).join('');
+  return `
+    ${summary ? `<div class="legend">${summary}</div>` : ''}
+    <div class="timeline"><div class="tl-body" id="tl-body" style="height:${H}px">${hours}${blocks}${nowLine}</div></div>
+    <p class="muted small">Midnight to midnight, ${TL_PX * 60}px per hour. Tap a block for its times. Switch to List to edit entries.</p>`;
+}
+
+function bindTimeline(body) {
+  if (!body) return;
+  body.addEventListener('pointerdown', e => {
+    const b = e.target.closest('.tl-block');
+    if (b) showTip(b, e.clientX, e.clientY); else hideTip();
+  });
+  body.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse') return;
+    const b = e.target.closest('.tl-block');
+    if (b) showTip(b, e.clientX, e.clientY); else hideTip();
+  });
+  body.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hideTip(); });
+}
 
 function renderLog() {
   const el = document.getElementById('view-log');
@@ -294,21 +413,41 @@ function renderLog() {
 
   el.innerHTML = `
     <h2>Log</h2>
+    <div class="seg-control">
+      <button data-mode="list" class="${logMode === 'list' ? 'active' : ''}">List</button>
+      <button data-mode="timeline" class="${logMode === 'timeline' ? 'active' : ''}">Timeline</button>
+    </div>
     <div class="day-nav">
       <button id="log-prev" aria-label="Previous day">‹</button>
       <span class="title">${isToday ? 'Today' : fmtDay(logDay)}</span>
       <button id="log-next" aria-label="Next day" ${isToday ? 'disabled' : ''}>›</button>
     </div>
+    ${logMode === 'timeline' ? timelineHtml(key) : `
     <div class="log-list">
       ${carry ? `<div class="log-row"><span class="swatch" style="background:${colorVar(carry.c)}"></span>
         <span class="muted">${esc(catBySlot(carry.c).name)} — carried over from ${fmtEventDay(carry)} ${fmtEventTime(carry)}</span></div>` : ''}
       ${rows.length ? rows.map(rowHtml).join('') : (carry ? '' : '<div class="empty">Nothing logged this day.</div>')}
     </div>
-    <p class="muted small">Tapped the wrong button or forgot to switch? Change a row's category or start time here. Deleting a row makes the previous activity continue through it. Times show as they were on the clock where you logged them; entries from another time zone are labeled with it.</p>
+    <p class="muted small">Tapped the wrong button or forgot to switch? Change a row's category or start time here. Deleting a row makes the previous activity continue through it. Times show as they were on the clock where you logged them; entries from another time zone are labeled with it.</p>`}
   `;
 
-  el.querySelector('#log-prev').addEventListener('click', () => { logDay = addDays(logDay, -1); renderLog(); });
-  el.querySelector('#log-next').addEventListener('click', () => { logDay = addDays(logDay, 1); renderLog(); });
+  el.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => {
+    logMode = b.dataset.mode; logScrollPending = true; renderLog();
+  }));
+  if (logMode === 'timeline') {
+    const body = el.querySelector('#tl-body');
+    bindTimeline(body);
+    if (logScrollPending) {
+      // Bring "now" (today) or the first block (past days) into view.
+      const mark = body.querySelector('.tl-now') || body.querySelector('.tl-block');
+      const y = mark ? mark.getBoundingClientRect().top + window.scrollY - window.innerHeight / 3 : 0;
+      window.scrollTo(0, Math.max(0, y));
+    }
+  }
+  logScrollPending = false;
+
+  el.querySelector('#log-prev').addEventListener('click', () => { logDay = addDays(logDay, -1); logScrollPending = true; renderLog(); });
+  el.querySelector('#log-next').addEventListener('click', () => { logDay = addDays(logDay, 1); logScrollPending = true; renderLog(); });
 
   el.querySelectorAll('.log-row[data-i]').forEach(row => {
     const i = Number(row.dataset.i);
@@ -468,8 +607,6 @@ document.addEventListener('scroll', hideTip, { passive: true });
 
 /* ---------- Settings view ---------- */
 
-function hasHistory(slot) { return state.events.some(e => e.c === slot); }
-
 function renderSettings() {
   const el = document.getElementById('view-settings');
   const active = activeCats();
@@ -519,16 +656,8 @@ function renderSettings() {
       if (v) { c.name = v; save(); render(); } else inp.value = c.name;
     });
   });
-  el.querySelectorAll('[data-act="rm"]').forEach(b => b.addEventListener('click', () => {
-    const slot = Number(b.closest('.set-row').dataset.slot);
-    const c = catBySlot(slot);
-    const cur = current();
-    if (cur && cur.c === slot) { alert(`Switch away from ${c.name} before removing it.`); return; }
-    if (!confirm(`Remove ${c.name}?`)) return;
-    if (hasHistory(slot)) c.archived = true;
-    else state.cats = state.cats.filter(x => x.slot !== slot);
-    save(); render();
-  }));
+  el.querySelectorAll('[data-act="rm"]').forEach(b => b.addEventListener('click', () =>
+    removeCategory(Number(b.closest('.set-row').dataset.slot))));
   el.querySelectorAll('[data-act="restore"]').forEach(b => b.addEventListener('click', () => {
     catBySlot(Number(b.closest('.set-row').dataset.slot)).archived = false;
     save(); render();
@@ -584,7 +713,8 @@ function render() {
 
 document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => {
   activeView = b.dataset.view;
-  if (activeView === 'log') logDay = startOfDay(Date.now());
+  if (activeView === 'log') { logDay = startOfDay(Date.now()); logScrollPending = true; }
+  if (activeView !== 'track') editMode = false;
   document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${activeView}`));
   window.scrollTo(0, 0);

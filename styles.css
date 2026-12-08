@@ -12,10 +12,12 @@
   /* Category colors used in charts (light-mode steps) */
   --c0: #257de0; --c1: #f47230; --c2: #00b894; --c3: #f2a600;
   --c4: #ee7fac; --c5: #008a17; --c6: #6a4ce2; --c7: #ec4647;
+  --c8: #a3368f; --c9: #7aa61b;
 
-  /* Category colors used for the big buttons (same hues, always with dark text) */
+  /* Category colors used for the big buttons and timeline blocks (same hues, always with dark text) */
   --b0: #338ced; --b1: #f47230; --b2: #00b894; --b3: #f2a600;
   --b4: #ee7fac; --b5: #0aac23; --b6: #9887ef; --b7: #eb6263;
+  --b8: #c95fae; --b9: #8db82a;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -30,6 +32,7 @@
 
     --c0: #338ced; --c1: #e76624; --c2: #00a888; --c3: #d28e05;
     --c4: #e24d8b; --c5: #0aac23; --c6: #9887ef; --c7: #eb6263;
+    --c8: #b8489a; --c9: #7aa61b;
   }
 }
 
@@ -251,3 +254,63 @@ table.avg .cat i { width: 12px; height: 12px; border-radius: 3px; flex: none; }
   content: ""; position: absolute; top: 14px; right: 14px;
   width: 14px; height: 14px; border-radius: 4px; background: var(--slot-color); opacity: .7;
 }
+
+/* Edit mode on the Track grid */
+.edit-hint { margin: 0 0 10px; font-weight: 600; }
+.cat-grid.editing .cat-btn[data-slot] { animation: jiggle .5s ease-in-out infinite alternate; }
+.cat-grid.editing .cat-btn[data-slot]:nth-child(even) { animation-delay: -.25s; }
+.cat-grid.editing .cat-btn[data-slot]::after {
+  content: "EDIT"; position: absolute; top: 12px; right: 12px;
+  font-size: 11px; font-weight: 800; letter-spacing: .08em;
+  background: rgba(0,0,0,.75); color: #fff; padding: 3px 7px; border-radius: 99px;
+}
+.cat-grid.editing .cat-btn.current { outline: none; }
+@keyframes jiggle { from { transform: rotate(-.8deg); } to { transform: rotate(.8deg); } }
+@media (prefers-reduced-motion: reduce) { .cat-grid.editing .cat-btn[data-slot] { animation: none; } }
+
+/* Rename / delete dialog */
+dialog#editor {
+  border: 0; border-radius: 18px; padding: 18px;
+  width: min(92vw, 360px);
+  background: var(--surface); color: var(--text);
+  box-shadow: 0 10px 40px rgba(0,0,0,.35);
+}
+dialog#editor::backdrop { background: rgba(0,0,0,.5); }
+.editor-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.editor-head i { width: 22px; height: 22px; border-radius: 6px; }
+.editor-head h3 { margin: 0; text-transform: none; letter-spacing: 0; font-size: 18px; color: var(--text); }
+#editor-name {
+  width: 100%; font-size: 18px;
+  background: var(--surface-2); border: 0; border-radius: 10px; padding: 10px 12px;
+  -webkit-user-select: text; user-select: text;
+}
+.dialog-actions { display: flex; flex-direction: row-reverse; gap: 8px; margin-top: 6px; }
+.dialog-actions .btn { padding: 11px 6px; }
+.btn.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+
+/* Day timeline (Log > Timeline) */
+.timeline { background: var(--surface); border-radius: 16px; padding: 14px 12px 14px 62px; }
+.tl-body { position: relative; }
+.tl-hour { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--line); }
+.tl-hour.major { border-top-style: solid; }
+.tl-hour span {
+  position: absolute; left: -54px; width: 46px; top: -8px;
+  text-align: right; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.tl-block {
+  position: absolute; left: 0; right: 0;
+  min-height: 2px;
+  border-radius: 4px;
+  /* 2px surface gap between neighbouring blocks */
+  box-shadow: 0 0 0 1px var(--surface);
+  color: #111;
+  padding: 0 8px;
+  overflow: hidden;
+  font-size: 13px; line-height: 16px;
+  display: flex; flex-direction: column; justify-content: center;
+}
+.tl-block b { font-weight: 700; }
+.tl-block span { opacity: .8; }
+.tl-now { position: absolute; left: -6px; right: 0; height: 2px; background: var(--danger); z-index: 2; pointer-events: none; }
+.tl-now::before { content: ""; position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); }
+.legend b { font-weight: 600; color: var(--text-2); }

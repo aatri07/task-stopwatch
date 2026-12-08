@@ -39,6 +39,12 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+/* Solid strip behind the iPhone status bar / Dynamic Island so scrolled content doesn't show through it. */
+body::before {
+  content: ""; position: fixed; top: 0; left: 0; right: 0;
+  height: env(safe-area-inset-top); background: var(--bg); z-index: 20;
+}
 body {
   background: var(--bg);
   color: var(--text);
@@ -309,8 +315,12 @@ dialog#editor::backdrop { background: rgba(0,0,0,.5); }
   font-size: 13px; line-height: 16px;
   display: flex; flex-direction: column; justify-content: center;
 }
-.tl-block b { font-weight: 700; }
-.tl-block span { opacity: .8; }
+.tl-block b { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-block span { opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Short blocks: name and duration on one line, e.g. "Break  17m". */
+.tl-block.one { flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }
+.tl-block.one b { flex: 0 1 auto; }
+.tl-block.one span { flex: none; }
 .tl-now { position: absolute; left: -6px; right: 0; height: 2px; background: var(--danger); z-index: 2; pointer-events: none; }
 .tl-now::before { content: ""; position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); }
 .legend b { font-weight: 600; color: var(--text-2); }

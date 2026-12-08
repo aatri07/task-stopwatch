@@ -337,9 +337,11 @@ function timelineHtml(key) {
     const range = `${fmtWall(p.ws)}–${p.running ? 'now' : fmtWall(p.we)}`;
     const dur = fmtDur(p.end - p.start);
     const h = p.mins * TL_PX;
-    const label = h >= 34 ? `<b>${name}</b><span>${range} · ${dur}</span>`
-                : h >= 16 ? `<b>${name}</b> <span>${dur}</span>` : '';
-    return `<div class="tl-block" style="top:${p.top * TL_PX}px;height:${h}px;background:${btnVar(p.c)}"
+    // Two lines need ~36px, one line ~16px; tinier blocks stay unlabeled (tap for details).
+    const size = h >= 38 ? 'two' : h >= 16 ? 'one' : 'tiny';
+    const label = size === 'two' ? `<b>${name}</b><span>${range} · ${dur}</span>`
+                : size === 'one' ? `<b>${name}</b><span>${dur}</span>` : '';
+    return `<div class="tl-block ${size}" style="top:${p.top * TL_PX}px;height:${h}px;background:${btnVar(p.c)}"
       data-tip="${name}" data-sub="${range} · ${dur}">${label}</div>`;
   }).join('');
   let nowLine = '';

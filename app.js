@@ -1,0 +1,573 @@
+'use strict';
+
+/*
+ * Time Laps — tap a category to start "lapping" it.
+ *
+ * How it keeps running when the app is closed: nothing is ever counted in the
+ * background. Each tap just saves { time, category } to localStorage. Elapsed
+ * time is always computed as (now - time of the last tap), so force-quitting,
+ * locking the phone, or rebooting changes nothing.
+ *
+ * Data model (localStorage key STORE_KEY):
+ *   cats:   [{ slot: 0-7, name, archived }]   slot = permanent id + color
+ *   events: [{ t: epoch ms, c: slot | null }] sorted by t; c=null means "stopped".
+ *   Event i covers the time from events[i].t until events[i+1].t (or now).
+ */
+
+const STORE_KEY = 'timeLaps.v1';
+const MAX_CATS = 8;          // eight distinct colors; a 9th would be ambiguous
+const DAY_MS = 86400000;
+// Starter categories; the other slots stay empty for the user to fill in later.
+// Slot = permanent color, so Sleeping keeps violet regardless of what gets added.
+const DEFAULT_CATS = [
+  { slot: 0, name: 'Working' },
+  { slot: 1, name: 'Break' },
+  { slot: 2, name: 'Eating' },
+  { slot: 6, name: 'Sleeping' },
+];
+
+/* ---------- State ---------- */
+
+function defaultState() {
+  return {
+    cats: DEFAULT_CATS.map(c => ({ ...c, archived: false })),
+    events: [],
+  };
+}
+
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem(STORE_KEY));
+    if (s && Array.isArray(s.cats) && Array.isArray(s.events)) return s;
+  } catch (_) { /* fall through */ }
+  return defaultState();
+}
+
+let state = load();
+
+function save() {
+  localStorage.setItem(STORE_KEY, JSON.stringify(state));
+}
+
+// Ask the browser not to evict our storage (helps on iOS/Safari).
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+/** Sort, drop duplicate consecutive categories, drop leading "stopped" events. */
+function normalize() {
+  state.events.sort((a, b) => a.t - b.t);
+  const out = [];
+  for (const e of state.events) {
+    const prev = out[out.length - 1];
+    if (!prev && e.c === null) continue;
+    if (prev && prev.c === e.c) continue;
+    out.push(e);
+  }
+  state.events = out;
+}
+
+const catBySlot = slot => state.cats.find(c => c.slot === slot);
+const activeCats = () => state.cats.filter(c => !c.archived).sort((a, b) => a.slot - b.slot);
+const freeSlots = () => {
+  const used = new Set(state.cats.map(c => c.slot));
+  return [...Array(MAX_CATS).keys()].filter(i => !used.has(i));
+};
+function addCategory(slot) {
+  if (slot === undefined) slot = freeSlots()[0];
+  if (slot === undefined) { alert('All 8 slots are in use. Restore a hidden category or remove one with no history.'); return; }
+  const name = (prompt('Name for this slot? (e.g. Exercise, Class, Commute)') || '').trim().slice(0, 24);
+  if (!name) return;
+  state.cats.push({ slot, name, archived: false });
+  save(); render();
+}
+const current = () => state.events[state.events.length - 1] || null;
+const colorVar = slot => `var(--c${slot})`;
+const btnVar = slot => `var(--b${slot})`;
+
+function switchTo(slot) {
+  const cur = current();
+  if (cur && cur.c === slot) return;
+  if (!cur && slot === null) return;
+  state.events.push({ t: Date.now(), c: slot });
+  save();
+  render();
+  if (navigator.vibrate) navigator.vibrate(15);
+  const label = slot === null ? 'Stopped' : `Started ${catBySlot(slot).name}`;
+  toast(label, 'Undo', () => {
+    // Only undo if nothing else was tapped in between.
+    const last = current();
+    if (last && last.c === slot) {
+      state.events.pop();
+      save();
+      render();
+    }
+  });
+}
+
+/* ---------- Time helpers ---------- */
+
+const startOfDay = ms => { const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+const addDays = (dayStart, n) => { const d = new Date(dayStart); return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime(); };
+const dayKey = ms => { const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+
+function fmtClock(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+function fmtDur(ms) {
+  const totalMin = Math.round(ms / 60000);
+  const h = Math.floor(totalMin / 60), m = totalMin % 60;
+  if (h === 0) return `${m}m`;
+  return m === 0 ? `${h}h` : `${h}h ${m}m`;
+}
+const fmtTime = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const fmtDay = ms => new Date(ms).toLocaleDateString([], { weekday: 'short', month: 'numeric', day: 'numeric' });
+function toLocalInput(ms) {
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** Segments [{c, start, end}] for tracked (non-stopped) time. */
+function segments(now = Date.now()) {
+  const ev = state.events, out = [];
+  for (let i = 0; i < ev.length; i++) {
+    if (ev[i].c === null) continue;
+    out.push({ c: ev[i].c, start: ev[i].t, end: i + 1 < ev.length ? ev[i + 1].t : now });
+  }
+  return out;
+}
+
+/** Map dayKey -> { slot: ms } for days within [fromDay, toDayExclusive). Splits at midnight. */
+function totalsByDay(fromDay, toDay, now = Date.now()) {
+  const map = new Map();
+  for (const s of segments(now)) {
+    let a = Math.max(s.start, fromDay);
+    const b = Math.min(s.end, toDay);
+    while (a < b) {
+      const next = Math.min(addDays(startOfDay(a), 1), b);
+      const k = dayKey(a);
+      const day = map.get(k) || {};
+      day[s.c] = (day[s.c] || 0) + (next - a);
+      map.set(k, day);
+      a = next;
+    }
+  }
+  return map;
+}
+
+function todayTotals(now = Date.now()) {
+  const t0 = startOfDay(now);
+  return totalsByDay(t0, addDays(t0, 1), now).get(dayKey(now)) || {};
+}
+
+/* ---------- Escaping ---------- */
+const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+/* ---------- Track view ---------- */
+
+function renderTrack() {
+  const el = document.getElementById('view-track');
+  const cur = current();
+  const running = cur && cur.c !== null;
+  const cat = running ? catBySlot(cur.c) : null;
+  const totals = todayTotals();
+
+  el.innerHTML = `
+    <div class="now-card" style="--now-color:${running ? btnVar(cur.c) : 'var(--line)'}">
+      <div class="now-label">${running ? '<span class="pulse"></span> Now' : 'Not tracking'}</div>
+      <div class="now-name">${running ? esc(cat.name) : 'Tap a category to start'}</div>
+      <div class="now-clock num" data-live="elapsed">${running ? fmtClock(Date.now() - cur.t) : '0:00:00'}</div>
+      <div class="muted small">${running ? `since ${fmtTime(cur.t)}` : '&nbsp;'}</div>
+    </div>
+    <div class="cat-grid ${running ? 'dim' : ''}">
+      ${activeCats().map(c => `
+        <button class="cat-btn ${running && cur.c === c.slot ? 'current' : ''}" data-slot="${c.slot}" style="--btn:${btnVar(c.slot)}">
+          <span class="name">${esc(c.name)}</span>
+          <span class="today num" data-live="today-${c.slot}">${fmtDur(totals[c.slot] || 0)} today</span>
+        </button>`).join('')}
+      ${freeSlots().map(slot => `
+        <button class="cat-btn empty-slot" data-empty="${slot}" style="--slot-color:${btnVar(slot)}">
+          <span class="name">+ Add</span>
+          <span class="today">Empty slot</span>
+        </button>`).join('')}
+    </div>
+    <div class="row-actions">
+      <button class="btn danger" id="stop-btn" ${running ? '' : 'disabled'}>Stop tracking</button>
+    </div>
+  `;
+  el.querySelectorAll('.cat-btn[data-slot]').forEach(b => b.addEventListener('click', () => switchTo(Number(b.dataset.slot))));
+  el.querySelectorAll('.cat-btn[data-empty]').forEach(b => b.addEventListener('click', () => addCategory(Number(b.dataset.empty))));
+  el.querySelector('#stop-btn').addEventListener('click', () => switchTo(null));
+}
+
+/** Cheap per-second update: only touches text, so taps are never swallowed by a re-render. */
+function tick() {
+  if (activeView !== 'track') return;
+  const cur = current();
+  const el = document.querySelector('[data-live="elapsed"]');
+  if (el && cur && cur.c !== null) el.textContent = fmtClock(Date.now() - cur.t);
+  if (cur && cur.c !== null) {
+    const t = todayTotals();
+    const span = document.querySelector(`[data-live="today-${cur.c}"]`);
+    if (span) span.textContent = `${fmtDur(t[cur.c] || 0)} today`;
+  }
+}
+
+/* ---------- Log view ---------- */
+
+let logDay = startOfDay(Date.now());
+
+function renderLog() {
+  const el = document.getElementById('view-log');
+  const dayEnd = addDays(logDay, 1);
+  const ev = state.events;
+  const isToday = logDay === startOfDay(Date.now());
+
+  // Event that was already running when this day began.
+  let carryIdx = -1;
+  for (let i = 0; i < ev.length && ev[i].t < logDay; i++) carryIdx = i;
+  const carry = carryIdx >= 0 && ev[carryIdx].c !== null ? ev[carryIdx] : null;
+
+  const rows = [];
+  ev.forEach((e, i) => { if (e.t >= logDay && e.t < dayEnd) rows.push(i); });
+
+  const optionsFor = sel => [
+    ...state.cats.slice().sort((a, b) => a.slot - b.slot)
+      .filter(c => !c.archived || c.slot === sel)
+      .map(c => `<option value="${c.slot}" ${c.slot === sel ? 'selected' : ''}>${esc(c.name)}</option>`),
+    `<option value="stop" ${sel === null ? 'selected' : ''}>(stopped)</option>`,
+  ].join('');
+
+  const rowHtml = i => {
+    const e = ev[i];
+    const end = i + 1 < ev.length ? ev[i + 1].t : null;
+    const dur = (end ?? Date.now()) - e.t;
+    return `
+      <div class="log-row" data-i="${i}">
+        <span class="swatch" style="background:${e.c === null ? 'var(--line)' : colorVar(e.c)}"></span>
+        <select data-act="cat">${optionsFor(e.c)}</select>
+        <button class="del" data-act="del">Delete</button>
+        <div class="meta">
+          <input type="datetime-local" data-act="time" value="${toLocalInput(e.t)}">
+          <span class="muted num">${e.c === null ? '' : (end ? fmtDur(dur) : `${fmtDur(dur)} · running`)}</span>
+        </div>
+      </div>`;
+  };
+
+  el.innerHTML = `
+    <h2>Log</h2>
+    <div class="day-nav">
+      <button id="log-prev" aria-label="Previous day">‹</button>
+      <span class="title">${isToday ? 'Today' : fmtDay(logDay)}</span>
+      <button id="log-next" aria-label="Next day" ${isToday ? 'disabled' : ''}>›</button>
+    </div>
+    <div class="log-list">
+      ${carry ? `<div class="log-row"><span class="swatch" style="background:${colorVar(carry.c)}"></span>
+        <span class="muted">${esc(catBySlot(carry.c).name)} — carried over from ${fmtDay(carry.t)} ${fmtTime(carry.t)}</span></div>` : ''}
+      ${rows.length ? rows.map(rowHtml).join('') : (carry ? '' : '<div class="empty">Nothing logged this day.</div>')}
+    </div>
+    <p class="muted small">Tapped the wrong button or forgot to switch? Change a row's category or start time here. Deleting a row makes the previous activity continue through it.</p>
+  `;
+
+  el.querySelector('#log-prev').addEventListener('click', () => { logDay = addDays(logDay, -1); renderLog(); });
+  el.querySelector('#log-next').addEventListener('click', () => { logDay = addDays(logDay, 1); renderLog(); });
+
+  el.querySelectorAll('.log-row[data-i]').forEach(row => {
+    const i = Number(row.dataset.i);
+    row.querySelector('[data-act="cat"]').addEventListener('change', e => {
+      state.events[i].c = e.target.value === 'stop' ? null : Number(e.target.value);
+      commitEdit();
+    });
+    row.querySelector('[data-act="del"]').addEventListener('click', () => {
+      const e = state.events[i];
+      const name = e.c === null ? 'this stop' : catBySlot(e.c).name;
+      if (!confirm(`Delete ${name} at ${fmtTime(e.t)}?`)) return;
+      state.events.splice(i, 1);
+      commitEdit();
+    });
+    row.querySelector('[data-act="time"]').addEventListener('change', e => {
+      const t = new Date(e.target.value).getTime();
+      const lo = i > 0 ? state.events[i - 1].t : -Infinity;
+      const hi = i + 1 < state.events.length ? state.events[i + 1].t : Date.now();
+      if (!Number.isFinite(t) || t <= lo || t >= hi) {
+        alert('That time would overlap the entry before or after it (or is in the future).');
+        renderLog();
+        return;
+      }
+      state.events[i].t = t;
+      commitEdit();
+    });
+  });
+}
+
+function commitEdit() {
+  normalize();
+  save();
+  render();
+}
+
+/* ---------- Stats view ---------- */
+
+let statsRange = 7;
+
+function renderStats() {
+  const el = document.getElementById('view-stats');
+  const now = Date.now();
+  const today = startOfDay(now);
+  const from = addDays(today, -(statsRange - 1));
+  const map = totalsByDay(from, addDays(today, 1), now);
+
+  const days = [];
+  for (let d = today; d >= from; d = addDays(d, -1)) days.push({ start: d, totals: map.get(dayKey(d)) || {} });
+
+  // Categories that appear in this range, in fixed slot order (color follows the category).
+  const present = new Set();
+  days.forEach(d => Object.keys(d.totals).forEach(k => present.add(Number(k))));
+  const cats = state.cats.filter(c => present.has(c.slot)).sort((a, b) => a.slot - b.slot);
+
+  // Averages: over days that have tracked time, excluding today (a partial day drags averages down),
+  // unless today is the only tracked day.
+  let avgDays = days.filter(d => d.start !== today && Object.keys(d.totals).length);
+  let includesToday = false;
+  if (!avgDays.length) { avgDays = days.filter(d => Object.keys(d.totals).length); includesToday = avgDays.length > 0; }
+  const sums = {};
+  avgDays.forEach(d => Object.entries(d.totals).forEach(([k, v]) => { sums[k] = (sums[k] || 0) + v; }));
+  const rangeTotals = {};
+  days.forEach(d => Object.entries(d.totals).forEach(([k, v]) => { rangeTotals[k] = (rangeTotals[k] || 0) + v; }));
+
+  const bar = d => cats.filter(c => d.totals[c.slot]).map(c => {
+    const ms = d.totals[c.slot];
+    return `<div class="seg" style="width:calc(${(ms / DAY_MS) * 100}% - 2px);background:${colorVar(c.slot)}"
+      data-tip="${esc(c.name)}" data-sub="${fmtDur(ms)} · ${fmtDay(d.start)}"></div>`;
+  }).join('');
+
+  const dayTotal = d => Object.values(d.totals).reduce((a, b) => a + b, 0);
+
+  el.innerHTML = `
+    <h2>Stats</h2>
+    <div class="seg-control" role="tablist">
+      ${[7, 14, 30].map(n => `<button data-range="${n}" class="${n === statsRange ? 'active' : ''}">${n} days</button>`).join('')}
+    </div>
+
+    ${cats.length ? `
+      <div class="legend">${cats.map(c => `<span><i style="background:${colorVar(c.slot)}"></i>${esc(c.name)}</span>`).join('')}</div>
+      <div class="chart" id="chart">
+        <div class="axis"><span></span><div class="ticks"><span style="left:0">0h</span><span style="left:25%">6h</span><span style="left:50%">12h</span><span style="left:75%">18h</span><span style="left:100%">24h</span></div><span></span></div>
+        ${days.map(d => `
+          <div class="day-row">
+            <span class="label">${d.start === today ? '<b>Today</b>' : fmtDay(d.start)}</span>
+            <div class="bar-track"><div class="bar">${bar(d)}</div></div>
+            <span class="total num">${dayTotal(d) ? fmtDur(dayTotal(d)) : '—'}</span>
+          </div>`).join('')}
+      </div>
+      <p class="muted small">Each bar is one day out of 24 hours. Tap a segment for details.</p>
+
+      <h3>Average per day</h3>
+      <table class="avg">
+        <thead><tr><th>Activity</th><th class="r">Avg / day</th><th class="r">Total</th></tr></thead>
+        <tbody>
+          ${cats.map(c => `
+            <tr>
+              <td><span class="cat"><i style="background:${colorVar(c.slot)}"></i>${esc(c.name)}</span></td>
+              <td class="r num">${avgDays.length ? fmtDur((sums[c.slot] || 0) / avgDays.length) : '—'}</td>
+              <td class="r num">${fmtDur(rangeTotals[c.slot] || 0)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+      <p class="muted small">Averaged over ${avgDays.length} tracked day${avgDays.length === 1 ? '' : 's'} in this range${includesToday ? ' (only today so far, so it is partial)' : ', not counting today since it isn’t over yet'}. Days with nothing logged are skipped.</p>
+    ` : '<div class="card"><div class="empty">No time tracked in this range yet. Head to Track and tap a category.</div></div>'}
+  `;
+
+  el.querySelectorAll('[data-range]').forEach(b => b.addEventListener('click', () => { statsRange = Number(b.dataset.range); renderStats(); }));
+  bindTooltips(el.querySelector('#chart'));
+}
+
+/* Tooltip: works with tap (phone) and hover (desktop). */
+const tooltip = document.getElementById('tooltip');
+let hotSeg = null;
+function showTip(seg, x, y) {
+  if (hotSeg) hotSeg.classList.remove('hot');
+  hotSeg = seg;
+  seg.classList.add('hot');
+  tooltip.innerHTML = `${seg.dataset.tip}<div class="sub">${seg.dataset.sub}</div>`;
+  tooltip.hidden = false;
+  const r = tooltip.getBoundingClientRect();
+  const left = Math.min(Math.max(8, x - r.width / 2), window.innerWidth - r.width - 8);
+  const top = y - r.height - 14 < 8 ? y + 18 : y - r.height - 14;
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
+function hideTip() {
+  tooltip.hidden = true;
+  if (hotSeg) hotSeg.classList.remove('hot');
+  hotSeg = null;
+}
+function bindTooltips(chart) {
+  if (!chart) return;
+  // Hit target is the whole row height, not just the thin segment.
+  chart.addEventListener('pointermove', e => {
+    const seg = segAt(chart, e.clientX, e.clientY);
+    if (seg) showTip(seg, e.clientX, e.clientY); else if (e.pointerType === 'mouse') hideTip();
+  });
+  chart.addEventListener('pointerdown', e => {
+    const seg = segAt(chart, e.clientX, e.clientY);
+    if (seg) showTip(seg, e.clientX, e.clientY); else hideTip();
+  });
+  chart.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hideTip(); });
+}
+function segAt(chart, x, y) {
+  for (const row of chart.querySelectorAll('.day-row')) {
+    const rr = row.getBoundingClientRect();
+    if (y < rr.top || y > rr.bottom) continue;
+    for (const seg of row.querySelectorAll('.seg')) {
+      const sr = seg.getBoundingClientRect();
+      if (x >= sr.left - 1 && x <= sr.right + 1) return seg;
+    }
+  }
+  return null;
+}
+document.addEventListener('scroll', hideTip, { passive: true });
+
+/* ---------- Settings view ---------- */
+
+function hasHistory(slot) { return state.events.some(e => e.c === slot); }
+
+function renderSettings() {
+  const el = document.getElementById('view-settings');
+  const active = activeCats();
+  const archived = state.cats.filter(c => c.archived).sort((a, b) => a.slot - b.slot);
+
+  el.innerHTML = `
+    <h2>Settings</h2>
+    <h3>Categories</h3>
+    <div class="card">
+      ${active.map(c => `
+        <div class="set-row" data-slot="${c.slot}">
+          <i style="background:${btnVar(c.slot)}"></i>
+          <input type="text" value="${esc(c.name)}" maxlength="24" aria-label="Category name">
+          <button class="rm" data-act="rm">Remove</button>
+        </div>`).join('')}
+    </div>
+    <p class="muted small">Up to ${MAX_CATS} categories, one color each. Renaming keeps the history. Removing a category with no history frees its slot. Removing one with history hides its button but keeps it in your stats.</p>
+    <div class="stack">
+      <button class="btn" id="add-cat" ${freeSlots().length ? '' : 'disabled'}>Add category (${freeSlots().length} empty slot${freeSlots().length === 1 ? '' : 's'} left)</button>
+    </div>
+
+    ${archived.length ? `
+      <h3>Hidden categories</h3>
+      <div class="card">
+        ${archived.map(c => `
+          <div class="set-row" data-slot="${c.slot}">
+            <i style="background:${btnVar(c.slot)}"></i>
+            <span style="flex:1">${esc(c.name)}</span>
+            <button data-act="restore">Restore</button>
+          </div>`).join('')}
+      </div>` : ''}
+
+    <h3>Backup</h3>
+    <div class="stack">
+      <button class="btn" id="export">Export data (JSON)</button>
+      <button class="btn" id="import">Import data</button>
+      <input type="file" id="import-file" accept="application/json,.json" hidden>
+      <button class="btn danger" id="reset">Erase everything</button>
+    </div>
+    <p class="muted small">All data lives only on this device. Export now and then if you want a backup.</p>
+  `;
+
+  el.querySelectorAll('.set-row input[type=text]').forEach(inp => {
+    inp.addEventListener('change', () => {
+      const c = catBySlot(Number(inp.closest('.set-row').dataset.slot));
+      const v = inp.value.trim();
+      if (v) { c.name = v; save(); render(); } else inp.value = c.name;
+    });
+  });
+  el.querySelectorAll('[data-act="rm"]').forEach(b => b.addEventListener('click', () => {
+    const slot = Number(b.closest('.set-row').dataset.slot);
+    const c = catBySlot(slot);
+    const cur = current();
+    if (cur && cur.c === slot) { alert(`Switch away from ${c.name} before removing it.`); return; }
+    if (!confirm(`Remove ${c.name}?`)) return;
+    if (hasHistory(slot)) c.archived = true;
+    else state.cats = state.cats.filter(x => x.slot !== slot);
+    save(); render();
+  }));
+  el.querySelectorAll('[data-act="restore"]').forEach(b => b.addEventListener('click', () => {
+    catBySlot(Number(b.closest('.set-row').dataset.slot)).archived = false;
+    save(); render();
+  }));
+  el.querySelector('#add-cat').addEventListener('click', () => addCategory());
+  el.querySelector('#export').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(state, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `time-laps-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+  const file = el.querySelector('#import-file');
+  el.querySelector('#import').addEventListener('click', () => file.click());
+  file.addEventListener('change', async () => {
+    try {
+      const s = JSON.parse(await file.files[0].text());
+      if (!Array.isArray(s.cats) || !Array.isArray(s.events)) throw new Error('bad file');
+      if (!confirm('Replace all current data with this file?')) return;
+      state = s; normalize(); save(); render();
+      toast('Imported');
+    } catch (_) { alert('That file doesn’t look like a Time Laps export.'); }
+  });
+  el.querySelector('#reset').addEventListener('click', () => {
+    if (!confirm('Erase all categories and history? This cannot be undone.')) return;
+    state = defaultState(); save(); render();
+  });
+}
+
+/* ---------- Toast ---------- */
+
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+function toast(msg, actionLabel, action) {
+  toastEl.innerHTML = `<span>${esc(msg)}</span>${actionLabel ? `<button>${esc(actionLabel)}</button>` : ''}`;
+  toastEl.hidden = false;
+  if (actionLabel) toastEl.querySelector('button').addEventListener('click', () => { action(); hideToast(); });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hideToast, 4000);
+}
+function hideToast() { toastEl.hidden = true; }
+
+/* ---------- Navigation & boot ---------- */
+
+let activeView = 'track';
+const renderers = { track: renderTrack, log: renderLog, stats: renderStats, settings: renderSettings };
+
+function render() {
+  hideTip();
+  renderers[activeView]();
+}
+
+document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => {
+  activeView = b.dataset.view;
+  if (activeView === 'log') logDay = startOfDay(Date.now());
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${activeView}`));
+  window.scrollTo(0, 0);
+  render();
+}));
+
+// Another tab/window changed the data, or the app came back to the foreground.
+window.addEventListener('storage', e => { if (e.key === STORE_KEY) { state = load(); render(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { state = load(); render(); } });
+
+// Re-render at midnight so "today" totals roll over.
+let lastDay = dayKey(Date.now());
+setInterval(() => {
+  const k = dayKey(Date.now());
+  if (k !== lastDay) { lastDay = k; render(); } else tick();
+}, 1000);
+
+normalize();
+render();
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

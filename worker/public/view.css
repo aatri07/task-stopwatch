@@ -1,0 +1,72 @@
+:root {
+  color-scheme: light;
+  --bg: #f4f4f5; --surface: #ffffff; --text: #191919; --text-2: #666666; --line: #dcdcdf; --danger: #c62828;
+}
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; --bg: #111214; --surface: #1c1d20; --text: #efefef; --text-2: #9c9c9c; --line: #34353a; --danger: #ff6b6b; }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+}
+[hidden] { display: none !important; }
+#app { max-width: 640px; margin: 0 auto; padding: calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 24px); }
+h1 { font-size: 24px; margin: 0; }
+.muted { color: var(--text-2); }
+.small { font-size: 13px; }
+header { margin-bottom: 12px; }
+header p { margin: 2px 0 0; font-size: 14px; }
+
+.now {
+  background: var(--surface); border-radius: 14px; padding: 12px 14px; margin-bottom: 12px;
+  display: flex; align-items: center; gap: 10px; font-weight: 600;
+}
+.now i { width: 12px; height: 12px; border-radius: 50%; flex: none; animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .now i { animation: none; } }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 12px; font-size: 14px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.legend b { font-weight: 600; color: var(--text-2); }
+
+.timeline { background: var(--surface); border-radius: 16px; padding: 14px 12px 14px 62px; }
+.tl-body { position: relative; }
+.tl-hour { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--line); }
+.tl-hour.major { border-top-style: solid; }
+.tl-hour span {
+  position: absolute; left: -54px; width: 46px; top: -8px;
+  text-align: right; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.tl-block {
+  position: absolute; left: 0; right: 0; min-height: 2px; border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--surface);
+  color: #111; padding: 0 8px; overflow: hidden;
+  font-size: 13px; line-height: 16px;
+  display: flex; flex-direction: column; justify-content: center;
+  cursor: default;
+}
+.tl-block b { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-block span { opacity: .8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-block.one { flex-direction: row; align-items: center; justify-content: flex-start; gap: 8px; }
+.tl-block.one span { flex: none; }
+.tl-block.hot { outline: 2px solid var(--text); outline-offset: -2px; }
+.tl-now { position: absolute; left: -6px; right: 0; height: 2px; background: var(--danger); z-index: 2; pointer-events: none; }
+.tl-now::before { content: ""; position: absolute; left: -4px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--danger); }
+
+.message { background: var(--surface); border-radius: 16px; padding: 28px 18px; text-align: center; color: var(--text-2); }
+.foot { margin-top: 14px; text-align: center; }
+
+#tooltip {
+  position: fixed; z-index: 30; background: var(--text); color: var(--bg);
+  padding: 7px 10px; border-radius: 10px; font-size: 14px; font-weight: 600;
+  pointer-events: none; white-space: nowrap; box-shadow: 0 4px 14px rgba(0,0,0,.25);
+}
+#tooltip div { font-weight: 400; opacity: .75; font-size: 12px; }
+
+/* Category colors (same as the app's buttons/timeline). */
+.c0 { background: #338ced; } .c1 { background: #f47230; } .c2 { background: #00b894; } .c3 { background: #f2a600; }
+.c4 { background: #ee7fac; } .c5 { background: #0aac23; } .c6 { background: #9887ef; } .c7 { background: #eb6263; }
+.c8 { background: #c95fae; } .c9 { background: #8db82a; }

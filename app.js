@@ -59,6 +59,7 @@ let state = load();
 
 function save() {
   localStorage.setItem(STORE_KEY, JSON.stringify(state));
+  schedulePush();
 }
 
 // Ask the browser not to evict our storage (helps on iOS/Safari).
@@ -607,6 +608,145 @@ function segAt(chart, x, y) {
 }
 document.addEventListener('scroll', hideTip, { passive: true });
 
+/* ---------- Sharing today's timeline ---------- */
+/*
+ * Optional. Uploads today's entries to your own share server (worker/ folder, a
+ * Cloudflare Worker) so people with the link can view today's timeline.
+ * Stored separately from your data (and left out of exports) because writeKey is
+ * what lets this phone update or delete the share.
+ *   share = { server, id, writeKey, lastPush, error }
+ */
+const SHARE_KEY = 'timeLaps.share';
+let share = (() => { try { return JSON.parse(localStorage.getItem(SHARE_KEY)) || {}; } catch (_) { return {}; } })();
+const saveShare = () => localStorage.setItem(SHARE_KEY, JSON.stringify(share));
+const shareLink = () => share.server && share.id ? `${share.server}/s/${share.id}` : '';
+
+/** Today's entries only (plus the one running into today), with just the categories they use. */
+function buildSharePayload(now = Date.now()) {
+  const key = dayKey(now), ev = state.events, events = [];
+  for (let i = 0; i < ev.length; i++) {
+    const end = i + 1 < ev.length ? ev[i + 1].t : now;
+    if (i === ev.length - 1 || wallKey(toWall(end, ev[i].z)) >= key) events.push({ t: ev[i].t, c: ev[i].c, z: ev[i].z });
+  }
+  const used = new Set(events.map(e => e.c));
+  const cats = state.cats.filter(c => used.has(c.slot)).map(c => ({ slot: c.slot, name: c.name.slice(0, 24) }));
+  return { v: 1, z: new Date(now).getTimezoneOffset(), cats, events };
+}
+
+async function shareApi(method, path, body, auth) {
+  const res = await fetch(share.server + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${share.writeKey}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { const err = new Error(out.error || `HTTP ${res.status}`); err.status = res.status; throw err; }
+  return out;
+}
+
+let pushTimer = null, pushing = false, pushAgain = false;
+function schedulePush(delay = 1500) {
+  if (!share.id) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushShare, delay);
+}
+async function pushShare() {
+  if (!share.id) return;
+  if (pushing) { pushAgain = true; return; }
+  pushing = true;
+  try {
+    await shareApi('PUT', `/api/shares/${share.id}`, buildSharePayload(), true);
+    share.lastPush = Date.now(); share.error = null;
+  } catch (e) {
+    if (e.status === 404 || e.status === 403) {
+      share.id = null; share.writeKey = null;
+      share.error = 'Your share link expired or was removed. Create a new one.';
+    } else {
+      share.error = navigator.onLine ? `Couldn't update the shared timeline (${e.message}). Will retry.` : 'Offline. The shared timeline will update when you are back online.';
+    }
+  }
+  pushing = false;
+  saveShare();
+  if (activeView === 'settings') renderSettings();
+  if (pushAgain) { pushAgain = false; schedulePush(0); }
+}
+window.addEventListener('online', () => schedulePush(0));
+
+async function createShare() {
+  const out = await shareApi('POST', '/api/shares', buildSharePayload());
+  share.id = out.id; share.writeKey = out.writeKey; share.lastPush = Date.now(); share.error = null;
+  saveShare();
+}
+async function deleteShare() {
+  if (!share.id) return;
+  try { await shareApi('DELETE', `/api/shares/${share.id}`, null, true); }
+  catch (e) { if (e.status !== 404) throw e; }   // already gone is fine
+  share.id = null; share.writeKey = null; share.lastPush = null; share.error = null;
+  saveShare();
+}
+async function shareAction(fn, okMsg) {
+  try { await fn(); if (okMsg) toast(okMsg); }
+  catch (e) { alert(`That didn't work: ${e.message}. Check your connection and the share server address.`); }
+  renderSettings();
+}
+
+function shareSectionHtml() {
+  if (!share.server) return `
+    <div class="card pad">
+      <p class="small" style="margin-top:0">Paste the address of your share server (see the README's "Sharing" setup), e.g. <span class="mono">https://time-laps-share.you.workers.dev</span></p>
+      <input type="url" id="share-server" placeholder="https://…workers.dev" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button class="btn" id="share-server-save" style="width:100%;margin-top:10px">Save server</button>
+    </div>`;
+  const status = share.error ? `<p class="small share-error">${esc(share.error)}</p>`
+    : share.lastPush ? `<p class="muted small">Last updated ${fmtTime(share.lastPush)}. Updates every time you switch activities.</p>` : '';
+  if (!share.id) return `
+    <div class="stack">
+      ${status}
+      <button class="btn" id="share-create">Create share link</button>
+      <p class="muted small">Anyone with the link can see today's timeline (activity names and times), and nothing else. Server: <span class="mono">${esc(share.server)}</span> · <button class="linkish" id="share-server-change">change</button></p>
+    </div>`;
+  return `
+    <div class="card pad">
+      <div class="share-link mono" id="share-link">${esc(shareLink())}</div>
+      <div class="row-actions" style="margin-top:10px">
+        <button class="btn" id="share-copy">Copy</button>
+        ${navigator.share ? '<button class="btn" id="share-send">Share…</button>' : ''}
+      </div>
+    </div>
+    ${status}
+    <div class="stack" style="margin-top:10px">
+      <button class="btn" id="share-regen">Regenerate link</button>
+      <button class="btn danger" id="share-stop">Stop sharing</button>
+    </div>
+    <p class="muted small">Regenerating turns the old link off immediately and gives you a new one. Only today's timeline is visible to viewers.</p>`;
+}
+
+function bindShareSection(el) {
+  const on = (sel, fn) => { const b = el.querySelector(sel); if (b) b.addEventListener('click', fn); };
+  on('#share-server-save', () => {
+    const v = el.querySelector('#share-server').value.trim().replace(/\/+$/, '');
+    let u;
+    try { u = new URL(v); } catch (_) { alert('That doesn’t look like a web address.'); return; }
+    if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') { alert('The address should start with https://'); return; }
+    share.server = u.origin; saveShare(); renderSettings();
+  });
+  on('#share-server-change', () => { share = {}; saveShare(); renderSettings(); });
+  on('#share-create', () => shareAction(createShare, 'Share link created'));
+  on('#share-copy', async () => {
+    try { await navigator.clipboard.writeText(shareLink()); toast('Link copied'); }
+    catch (_) { getSelection().selectAllChildren(el.querySelector('#share-link')); toast('Select and copy the link'); }
+  });
+  on('#share-send', () => navigator.share({ title: "My day · Time Laps", url: shareLink() }).catch(() => {}));
+  on('#share-regen', () => {
+    if (!confirm('Make a new link? The current link stops working right away, so anyone using it will need the new one.')) return;
+    shareAction(async () => { await deleteShare(); await createShare(); }, 'New link created; the old one is off');
+  });
+  on('#share-stop', () => {
+    if (!confirm('Stop sharing? The link stops working right away.')) return;
+    shareAction(deleteShare, 'Sharing turned off');
+  });
+}
+
 /* ---------- Settings view ---------- */
 
 function renderSettings() {
@@ -641,6 +781,9 @@ function renderSettings() {
           </div>`).join('')}
       </div>` : ''}
 
+    <h3>Share today's timeline</h3>
+    ${shareSectionHtml()}
+
     <h3>Backup</h3>
     <div class="stack">
       <button class="btn" id="export">Export data (JSON)</button>
@@ -648,8 +791,9 @@ function renderSettings() {
       <input type="file" id="import-file" accept="application/json,.json" hidden>
       <button class="btn danger" id="reset">Erase everything</button>
     </div>
-    <p class="muted small">All data lives only on this device. Export now and then if you want a backup.</p>
+    <p class="muted small">Your data lives on this device${share.id ? ' (plus today\'s timeline on your share server while sharing is on)' : ''}. Export now and then if you want a backup.</p>
   `;
+  bindShareSection(el);
 
   el.querySelectorAll('.set-row input[type=text]').forEach(inp => {
     inp.addEventListener('change', () => {
@@ -725,13 +869,13 @@ document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click
 
 // Another tab/window changed the data, or the app came back to the foreground.
 window.addEventListener('storage', e => { if (e.key === STORE_KEY) { state = load(); render(); } });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { state = load(); render(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { state = load(); render(); schedulePush(0); } });
 
 // Re-render at midnight so "today" totals roll over.
 let lastDay = dayKey(Date.now());
 setInterval(() => {
   const k = dayKey(Date.now());
-  if (k !== lastDay) { lastDay = k; render(); } else tick();
+  if (k !== lastDay) { lastDay = k; render(); schedulePush(0); } else tick();
 }, 1000);
 
 normalize();

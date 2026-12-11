@@ -1,0 +1,19 @@
+name = "time-laps-share"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Static files for the viewer page (view.html, view.js, view.css).
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Where shared timelines are stored. Create it with:
+#   npx wrangler kv namespace create SHARES
+# and paste the id it prints below.
+[[kv_namespaces]]
+binding = "SHARES"
+id = "PASTE_KV_NAMESPACE_ID_HERE"
+
+[vars]
+# Sites allowed to create/update/delete shares (the Time Laps app itself).
+ALLOWED_ORIGINS = "https://aatri07.github.io,http://localhost:8765"
